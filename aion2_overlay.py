@@ -34,7 +34,7 @@ import webbrowser
 from tkinter import messagebox, simpledialog
 
 APP_NAME = "Aion 2 Gruppen-HP"
-APP_VERSION = "3.3"
+APP_VERSION = "3.4"
 UPDATE_REPO = "dennishardt/aion-overlay"      # GitHub-Projekt mit den Releases
 UPDATE_ASSET = "Aion2-Gruppen-HP.exe"
 
@@ -87,9 +87,13 @@ OP_PARTY_INFO = 0x9200
 OP_EFFECT_ADD = 0x382A        # Effekt auf Ziel: entity | 01 | flags | slot | skill u32 | dauer ms u32 | ...
 OP_EFFECT_UPD = 0x382B        # Effekt auffrischen: entity | flags | slot | (wie oben)
 OP_EFFECT_DEL = 0x382C        # Effekte entfernen: entity | n | n * (typ | slot | grund [| entity + 8 bytes])
-NPC_SKILL_MAX = 100_000_000   # Spieler-Fähigkeiten haben 9-stellige IDs, Monster-Fähigkeiten 8-stellige
-DEBUFF_MIN_MS = 1500          # ganz kurze Effekte (Treffer-Stagger) ignorieren
+OP_HIT = 0x3804               # Treffer/Tick: ziel | 2 bytes | quelle | fähigkeit u32 (= effekt-id // 10) | ...
+DEBUFF_MIN_MS = 1500          # ganz kurze Effekte ignorieren
 DEBUFF_MAX_MS = 600_000
+TICK_MIN_DELAY = 0.3          # Tick frühestens so lange nach dem Auftragen (sonst ist es der Treffer selbst)
+TICK_MIN_GAP = 0.5            # zwei Ticks müssen zeitlich auseinander liegen (sonst Mehrfachtreffer)
+TICKS_NEEDED = 2
+KNOWN_DOTS = {30010151, 30010161}   # in Aufnahmen beobachtete Schaden-über-Zeit-Effekte
 RE_PARTY_INFO = re.compile(rb'(.{4}).{4}\x24[0-9A-Fa-f-]{36}.{8}', re.S)
 
 
@@ -369,7 +373,7 @@ class Member:
         self.last_drop = 0.0       # Zeitpunkt des letzten deutlichen HP-Verlusts
         self.drop_amount = 0
         self.died_at = 0.0
-        self.effects = {}          # slot -> [skill, ende, ist_debuff]
+        self.effects = {}          # slot -> [skill, ende, verursacher, ist_dot, beginn, ticks, letzter_tick]
 
 
 class PartyState:
@@ -377,6 +381,8 @@ class PartyState:
     SELF_WINDOW = 10.0
 
     def __init__(self):
+        self.dot_skills = set(KNOWN_DOTS)   # Effekte, die nachweislich ticken (wird gespeichert)
+        self.dots_changed = False
         self.lock = threading.Lock()
         self.members = {}
         self.names = {}            # entity -> name (auch für noch-nicht-Mitglieder)
@@ -427,6 +433,8 @@ class PartyState:
                     self._effect_add(op, b, now)
                 elif op == OP_EFFECT_DEL:
                     self._effect_del(b)
+                elif op == OP_HIT:
+                    self._hit(b, now)
             except (IndexError, ValueError, struct.error):
                 pass
 
@@ -440,12 +448,36 @@ class PartyState:
         slot, i = varint(b, i)
         skill, dur = struct.unpack_from("<II", b, i)
         caster, _ = varint(b, i + 20)
-        debuff = (1_000_000 <= skill < NPC_SKILL_MAX and caster != e
-                  and DEBUFF_MIN_MS <= dur <= DEBUFF_MAX_MS)
-        if debuff:
-            m.effects[slot] = [skill, now + dur / 1000.0, True]
-        else:
+        # nur Effekte von außerhalb der Gruppe (Gegner) mit sinnvoller Dauer sind DoT-Kandidaten
+        if caster == e or caster in self.members or not DEBUFF_MIN_MS <= dur <= DEBUFF_MAX_MS:
             m.effects.pop(slot, None)
+            return
+        old = m.effects.get(slot)
+        known = skill in self.dot_skills or (old is not None and old[0] == skill and old[3])
+        same = old is not None and old[0] == skill
+        m.effects[slot] = [skill, now + dur / 1000.0, caster, known,
+                           old[4] if same else now, old[5] if same else 0, old[6] if same else 0.0]
+
+    def _hit(self, b, now):
+        """Treffer derselben Fähigkeit während der Laufzeit eines Effekts = Schaden über Zeit."""
+        e, i = varint(b, 0)
+        m = self.members.get(e)
+        if m is None or not m.effects:
+            return
+        i += 2
+        src, i = varint(b, i)
+        base = struct.unpack_from("<I", b, i)[0]
+        for eff in m.effects.values():
+            if not eff[3] and eff[2] == src and eff[0] // 10 == base and now - eff[4] >= TICK_MIN_DELAY \
+                    and now - eff[6] >= TICK_MIN_GAP:
+                eff[5] += 1
+                eff[6] = now
+                if eff[5] < TICKS_NEEDED:
+                    continue
+                eff[3] = True
+                if eff[0] not in self.dot_skills:
+                    self.dot_skills.add(eff[0])
+                    self.dots_changed = True
 
     def _effect_del(self, b):
         e, i = varint(b, 0)
@@ -588,7 +620,7 @@ class PartyState:
                 out.append({"eid": m.eid, "name": name, "hp": m.hp, "max": m.max_hp,
                             "self": m.is_self, "last_drop": m.last_drop,
                             "drop": m.drop_amount, "updated": m.last_update,
-                            "debuffs": sorted(end for sk, end, d in m.effects.values() if d)})
+                            "debuffs": sorted(eff[1] for eff in m.effects.values() if eff[3])})
             return out, self.messages, self.last_msg
 
     def reset(self):
@@ -918,6 +950,8 @@ class Overlay:
 
     def _save(self):
         self.cfg["x"], self.cfg["y"] = self.root.winfo_x(), self.root.winfo_y()
+        self.cfg["dot_skills"] = sorted(self.state.dot_skills)
+        self.state.dots_changed = False
         try:
             os.makedirs(CONFIG_DIR, exist_ok=True)
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -1175,6 +1209,8 @@ class Overlay:
             if not self._in_game():
                 self.root.after(0, self.offer_update)
         now = time.time()
+        if self.state.dots_changed:
+            self._save()
         self._update_visibility(now)
         self.state.prune(now)
         members, nmsg, last = self.state.snapshot()
@@ -1240,11 +1276,11 @@ class Overlay:
         if always:
             sub = self.status_fn()
         elif n and ndeb:
-            sub = f"{n} unter {int(round(self.cfg['threshold'] * 100))} % · {ndeb} mit Debuff"
+            sub = f"{n} unter {int(round(self.cfg['threshold'] * 100))} % · {ndeb} mit DoT"
         elif n:
             sub = f"{n} {'Person' if n == 1 else 'Personen'} unter {int(round(self.cfg['threshold'] * 100))} %"
         elif ndeb:
-            sub = f"{ndeb} {'Person' if ndeb == 1 else 'Personen'} mit Debuff"
+            sub = f"{ndeb} {'Person' if ndeb == 1 else 'Personen'} mit DoT"
         else:
             sub = "alle wieder geheilt"
         if rec:
@@ -1304,7 +1340,7 @@ class Overlay:
         debs = [e for e in m["debuffs"] if e > now] if self.cfg["warn_debuff"] and not dead else []
         if debs:
             left = max(1, int(debs[-1] - now + 0.99))
-            t = f"Debuff · {left} s" if len(debs) == 1 else f"{len(debs)} Debuffs · {left} s"
+            t = f"DoT · {left} s" if len(debs) == 1 else f"{len(debs)} DoTs · {left} s"
             dx = c.bbox(tid)[2] + 8
             tw = c.create_text(0, -100, text=t, font=(FONT, 8, "bold"))
             bw_ = c.bbox(tw)[2] - c.bbox(tw)[0]; c.delete(tw)
@@ -1444,7 +1480,7 @@ class SettingsWindow:
                     lambda: ov.set_option("only_in_game", self.v_game.get()))
 
         self.v_deb = tk.BooleanVar(value=cfg["warn_debuff"])
-        self._check(outer, "Debuffs von Gegnern anzeigen", self.v_deb,
+        self._check(outer, "Schaden über Zeit (Blutung, Gift …) anzeigen", self.v_deb,
                     lambda: ov.set_option("warn_debuff", self.v_deb.get()))
         self.v_upd = tk.BooleanVar(value=cfg["auto_update"])
         self._check(outer, "Beim Start nach Updates suchen", self.v_upd,
@@ -1569,6 +1605,7 @@ def main():
         cfg["x"], cfg["y"] = (int(v) for v in args.pos.split(","))
 
     state = PartyState()
+    state.dot_skills.update(int(x) for x in cfg.get("dot_skills", []) if str(x).isdigit())
     stop_evt = threading.Event()
 
     if args.replay:

@@ -1,8 +1,8 @@
 # Aion 2 Gruppen-HP
 
 Kleines Overlay für Heiler in Aion 2: Es warnt, sobald ein Gruppenmitglied HP verliert
-oder von einem Gegner einen Debuff bekommt, damit du schnell heilen bzw. reinigen kannst.
-Debuffs erscheinen lila mit Restzeit. Deine eigene Zeile ist blau hervorgehoben.
+oder Schaden über Zeit (Blutung, Gift …) von einem Gegner hat, damit du schnell heilen bzw.
+reinigen kannst. DoTs erscheinen lila mit Restzeit. Deine eigene Zeile ist blau hervorgehoben.
 
 Das Overlay erscheint nur, wenn Aion 2 im Vordergrund ist.
 
