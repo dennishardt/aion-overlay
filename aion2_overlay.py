@@ -23,6 +23,7 @@ import ctypes
 import json
 import os
 import re
+import struct
 import sys
 import threading
 import time
@@ -33,7 +34,7 @@ import webbrowser
 from tkinter import messagebox, simpledialog
 
 APP_NAME = "Aion 2 Gruppen-HP"
-APP_VERSION = "3.2"
+APP_VERSION = "3.3"
 UPDATE_REPO = "dennishardt/aion-overlay"      # GitHub-Projekt mit den Releases
 UPDATE_ASSET = "Aion2-Gruppen-HP.exe"
 
@@ -83,6 +84,12 @@ OP_PARTY = 0x921B
 OP_STATS = 0x8D00
 OP_SPAWN = 0x3645
 OP_PARTY_INFO = 0x9200
+OP_EFFECT_ADD = 0x382A        # Effekt auf Ziel: entity | 01 | flags | slot | skill u32 | dauer ms u32 | ...
+OP_EFFECT_UPD = 0x382B        # Effekt auffrischen: entity | flags | slot | (wie oben)
+OP_EFFECT_DEL = 0x382C        # Effekte entfernen: entity | n | n * (typ | slot | grund [| entity + 8 bytes])
+NPC_SKILL_MAX = 100_000_000   # Spieler-Fähigkeiten haben 9-stellige IDs, Monster-Fähigkeiten 8-stellige
+DEBUFF_MIN_MS = 1500          # ganz kurze Effekte (Treffer-Stagger) ignorieren
+DEBUFF_MAX_MS = 600_000
 RE_PARTY_INFO = re.compile(rb'(.{4}).{4}\x24[0-9A-Fa-f-]{36}.{8}', re.S)
 
 
@@ -362,6 +369,7 @@ class Member:
         self.last_drop = 0.0       # Zeitpunkt des letzten deutlichen HP-Verlusts
         self.drop_amount = 0
         self.died_at = 0.0
+        self.effects = {}          # slot -> [skill, ende, ist_debuff]
 
 
 class PartyState:
@@ -415,8 +423,44 @@ class PartyState:
                         name = self._read_name(b, m.end())
                         if name:
                             self._set_name(e, name)
-            except (IndexError, ValueError):
+                elif op in (OP_EFFECT_ADD, OP_EFFECT_UPD):
+                    self._effect_add(op, b, now)
+                elif op == OP_EFFECT_DEL:
+                    self._effect_del(b)
+            except (IndexError, ValueError, struct.error):
                 pass
+
+    # --- Effekte (Buffs/Debuffs) ---
+    def _effect_add(self, op, b, now):
+        e, i = varint(b, 0)
+        m = self.members.get(e)
+        if m is None:
+            return
+        i += 2 if op == OP_EFFECT_ADD else 1
+        slot, i = varint(b, i)
+        skill, dur = struct.unpack_from("<II", b, i)
+        caster, _ = varint(b, i + 20)
+        debuff = (1_000_000 <= skill < NPC_SKILL_MAX and caster != e
+                  and DEBUFF_MIN_MS <= dur <= DEBUFF_MAX_MS)
+        if debuff:
+            m.effects[slot] = [skill, now + dur / 1000.0, True]
+        else:
+            m.effects.pop(slot, None)
+
+    def _effect_del(self, b):
+        e, i = varint(b, 0)
+        m = self.members.get(e)
+        if m is None or not m.effects:
+            return
+        n = b[i]; i += 1
+        for _ in range(n):
+            i += 1                          # typ
+            slot, i = varint(b, i)
+            reason = b[i]; i += 1
+            m.effects.pop(slot, None)
+            if reason == 0x0B:              # von jemandem entfernt: entity + 8 bytes
+                _, i = varint(b, i)
+                i += 8
 
     def _stats(self, b, now):
         # entity | maske; maske&1: n*(typ u8, u32); maske&2: n*(typ u8, i64) – typ 0 = HP, 7 = max HP
@@ -533,14 +577,18 @@ class PartyState:
         """Liste von dicts, "ich" zuerst, dann Gruppenreihenfolge."""
         with self.lock:
             out = []
+            now = time.time()
             for m in sorted(self.members.values(), key=lambda m: m.order):
+                for slot in [k for k, v in m.effects.items() if v[1] < now]:
+                    del m.effects[slot]         # abgelaufen
                 if m.is_self:
                     name = "Ich"
                 else:
                     name = self.custom_names.get(m.eid) or m.name or f"Mitglied {m.order}"
                 out.append({"eid": m.eid, "name": name, "hp": m.hp, "max": m.max_hp,
                             "self": m.is_self, "last_drop": m.last_drop,
-                            "drop": m.drop_amount, "updated": m.last_update})
+                            "drop": m.drop_amount, "updated": m.last_update,
+                            "debuffs": sorted(end for sk, end, d in m.effects.values() if d)})
             return out, self.messages, self.last_msg
 
     def reset(self):
@@ -719,6 +767,8 @@ GREEN = "#43c463"
 YELLOW = "#e8b33a"
 RED = "#e5484d"
 GHOST = "#8a3a40"
+PURPLE = "#b58cff"
+PURPLE_BG = "#35264f"
 BAR_BG = "#2a2a34"
 
 WIDTH = 300
@@ -731,7 +781,8 @@ CRITICAL = 0.40
 FONT = "Segoe UI"
 
 DEFAULTS = {"mode": "warn", "threshold": 0.90, "linger": 2.0,
-            "show_self": True, "alpha": 0.92, "only_in_game": True, "auto_update": True}
+            "show_self": True, "alpha": 0.92, "only_in_game": True, "auto_update": True,
+            "warn_debuff": True}
 
 
 def hp_color(frac):
@@ -1078,7 +1129,8 @@ class Overlay:
                 continue          # HP noch unbekannt -> nichts anzeigen (schon gar nicht "TOT")
             frac = max(0.0, min(1.0, hp / mx))
             dead = hp <= 0
-            if dead or frac < thr:
+            debuffed = self.cfg["warn_debuff"] and bool(m["debuffs"])
+            if dead or frac < thr or debuffed:
                 self.alarm_until[eid] = now + self.cfg["linger"]
             self._animate(eid, frac, now)
             if not warn or self.alarm_until.get(eid, 0) > now:
@@ -1129,7 +1181,8 @@ class Overlay:
         d = self.cap.diag if self.cap is not None else None
         if d is not None and now - self.last_diag_log >= 1.0:
             self.last_diag_log = now
-            d.write({"t": now, "shown": [[hex(m["eid"]), m["name"], m["hp"], m["max"]] for m in members],
+            d.write({"t": now, "shown": [[hex(m["eid"]), m["name"], m["hp"], m["max"], len(m["debuffs"])]
+                                         for m in members],
                      "msgs": nmsg, "resyncs": self.cap.resyncs, "err": self.cap.error})
         live = nmsg > 0 and now - last < 5
         rows = self._visible(members, now)
@@ -1149,7 +1202,8 @@ class Overlay:
                 h = PAD + HEADER_H + 34 + PAD
             rrect(c, 0, 0, w - 1, h - 1, 12, fill=PANEL, outline=PANEL_EDGE, width=1)
             below = sum(1 for _, f, dd in rows if dd or f < self.cfg["threshold"])
-            self._draw_header(c, w, live, nmsg, d is not None, always, below)
+            ndeb = sum(1 for m, _, dd in rows if m["debuffs"] and not dd) if self.cfg["warn_debuff"] else 0
+            self._draw_header(c, w, live, nmsg, d is not None, always, below, ndeb)
             y = PAD + HEADER_H
             if not rows:
                 c.create_text(w / 2, y + 14, text="Warte auf Gruppendaten …",
@@ -1174,7 +1228,7 @@ class Overlay:
         if rec:
             c.create_oval(s - 11, 4, s - 5, 10, fill=RED, outline="")
 
-    def _draw_header(self, c, w, live, nmsg, rec, always, n):
+    def _draw_header(self, c, w, live, nmsg, rec, always, n, ndeb=0):
         y = PAD + HEADER_H / 2 - 3
         col = GREEN if live else (FAINT if nmsg == 0 else RED)
         # kleines Kreuz-Logo
@@ -1185,8 +1239,12 @@ class Overlay:
         c.create_text(PAD + 24, y, text=title, fill=FG, anchor="w", font=(FONT, 10, "bold"))
         if always:
             sub = self.status_fn()
+        elif n and ndeb:
+            sub = f"{n} unter {int(round(self.cfg['threshold'] * 100))} % · {ndeb} mit Debuff"
         elif n:
             sub = f"{n} {'Person' if n == 1 else 'Personen'} unter {int(round(self.cfg['threshold'] * 100))} %"
+        elif ndeb:
+            sub = f"{ndeb} {'Person' if ndeb == 1 else 'Personen'} mit Debuff"
         else:
             sub = "alle wieder geheilt"
         if rec:
@@ -1241,8 +1299,18 @@ class Overlay:
         if d > 0.001 and not dead:
             rrect(c, ix0, by0, ix0 + max(8, bw * d), by1, 4, fill=hp_color(frac))
         # Zeile 3: Zahlen und Schaden
-        c.create_text(ix0, y + 42, text=f"{fmt(m['hp'])} / {fmt(m['max'])}", fill=DIM, anchor="w",
-                      font=(FONT, 8))
+        tid = c.create_text(ix0, y + 42, text=f"{fmt(m['hp'])} / {fmt(m['max'])}", fill=DIM, anchor="w",
+                            font=(FONT, 8))
+        debs = [e for e in m["debuffs"] if e > now] if self.cfg["warn_debuff"] and not dead else []
+        if debs:
+            left = max(1, int(debs[-1] - now + 0.99))
+            t = f"Debuff · {left} s" if len(debs) == 1 else f"{len(debs)} Debuffs · {left} s"
+            dx = c.bbox(tid)[2] + 8
+            tw = c.create_text(0, -100, text=t, font=(FONT, 8, "bold"))
+            bw_ = c.bbox(tw)[2] - c.bbox(tw)[0]; c.delete(tw)
+            rrect(c, dx, y + 35, dx + bw_ + 16, y + 49, 7, fill=PURPLE_BG)
+            c.create_oval(dx + 5, y + 39.5, dx + 10, y + 44.5, fill=PURPLE, outline="")
+            c.create_text(dx + 13, y + 42, text=t, fill=PURPLE, anchor="w", font=(FONT, 8, "bold"))
         if flash and not dead and m["drop"]:
             t = f"−{fmt(m['drop'])}"
             tw = 7 * len(t) + 8
@@ -1354,7 +1422,7 @@ class SettingsWindow:
         seg = tk.Frame(outer, bg=CARD, padx=3, pady=3)
         seg.pack(fill="x")
         self.mode_btns = {}
-        for val, label in (("warn", "Nur bei HP-Verlust"), ("always", "Immer anzeigen")):
+        for val, label in (("warn", "Nur bei Warnung"), ("always", "Immer anzeigen")):
             b = tk.Label(seg, text=label, font=(FONT, 9, "bold"), padx=10, pady=7, cursor="hand2")
             b.pack(side="left", fill="x", expand=True)
             b.bind("<Button-1>", lambda e, v=val: self._set_mode(v))
@@ -1375,6 +1443,9 @@ class SettingsWindow:
         self._check(outer, "Nur anzeigen, wenn Aion 2 im Vordergrund ist", self.v_game,
                     lambda: ov.set_option("only_in_game", self.v_game.get()))
 
+        self.v_deb = tk.BooleanVar(value=cfg["warn_debuff"])
+        self._check(outer, "Debuffs von Gegnern anzeigen", self.v_deb,
+                    lambda: ov.set_option("warn_debuff", self.v_deb.get()))
         self.v_upd = tk.BooleanVar(value=cfg["auto_update"])
         self._check(outer, "Beim Start nach Updates suchen", self.v_upd,
                     lambda: ov.set_option("auto_update", self.v_upd.get()))
