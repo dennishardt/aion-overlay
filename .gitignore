@@ -1,0 +1,12 @@
+# Nur Quellcode ins Repo – keine Aufnahmen, Diagnosen oder Builds
+*
+!.gitignore
+!README.md
+!aion2_overlay.py
+!release.ps1
+!build_src/
+!build_src/app.ico
+!build_src/app.png
+!.github/
+!.github/workflows/
+!.github/workflows/release.yml

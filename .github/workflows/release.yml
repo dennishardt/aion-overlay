@@ -1,0 +1,51 @@
+name: Release
+
+# Ein Tag wie v3.2 baut die .exe und veröffentlicht sie als GitHub-Release.
+# Die App sucht dort nach Updates.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Version prüfen
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path aion2_overlay.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} passt nicht zu APP_VERSION $v" }
+
+      - name: Abhängigkeiten
+        run: python -m pip install scapy psutil pyinstaller
+
+      - name: .exe bauen
+        run: >
+          python -m PyInstaller --noconfirm --onefile --windowed
+          --name Aion2-Gruppen-HP
+          --icon build_src/app.ico
+          --add-data "build_src/app.ico;."
+          aion2_overlay.py
+
+      - name: Release-Notizen aus der Tag-Nachricht
+        shell: pwsh
+        run: |
+          git fetch --force origin "refs/tags/${{ github.ref_name }}:refs/tags/${{ github.ref_name }}"
+          $notes = git tag -l --format='%(contents)' "${{ github.ref_name }}"
+          if (-not $notes) { $notes = "Version ${{ github.ref_name }}" }
+          Set-Content -Path "${{ runner.temp }}/notes.md" -Value $notes -Encoding utf8
+
+      - name: Release veröffentlichen
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Aion2-Gruppen-HP.exe
+          body_path: ${{ runner.temp }}/notes.md
