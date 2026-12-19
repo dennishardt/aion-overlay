@@ -34,7 +34,7 @@ import webbrowser
 from tkinter import messagebox, simpledialog
 
 APP_NAME = "HealthMeter"
-APP_VERSION = "3.7"
+APP_VERSION = "3.8"
 UPDATE_REPO = "dennishardt/aion-overlay"      # GitHub-Projekt mit den Releases
 UPDATE_ASSET = "HealthMeter.exe"
 UPDATE_ASSET_OLD = "Aion2-Gruppen-HP.exe"     # Name bis Version 3.5
@@ -1267,10 +1267,12 @@ class Overlay:
         if rec:   # nur noch der Hinweis auf eine laufende Diagnose-Aufnahme
             c.create_text(PAD + 24 + (62 if always else 92), y + 1, text="● REC", fill=RED,
                           anchor="w", font=(FONT, 8, "bold"))
-        # Zahnrad
-        gx, gy = w - PAD - 10, y
-        self.gear_box = (gx - 11, gy - 11, gx + 11, gy + 11)
-        c.create_text(gx, gy, text="\u2699", fill=DIM, font=(FONT, 12))
+        # Zahnrad nur in der Daueranzeige, nicht bei einer HP-Warnung
+        # (Einstellungen bleiben per Rechtsklick / Doppelklick erreichbar)
+        if always:
+            gx, gy = w - PAD - 10, y
+            self.gear_box = (gx - 11, gy - 11, gx + 11, gy + 11)
+            c.create_text(gx, gy, text="\u2699", fill=DIM, font=(FONT, 12))
 
     def _draw_row(self, c, m, frac, dead, y, now):
         x0, x1 = PAD, WIDTH - PAD
