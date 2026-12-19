@@ -34,7 +34,7 @@ import webbrowser
 from tkinter import messagebox, simpledialog
 
 APP_NAME = "HealthMeter"
-APP_VERSION = "3.6"
+APP_VERSION = "3.7"
 UPDATE_REPO = "dennishardt/aion-overlay"      # GitHub-Projekt mit den Releases
 UPDATE_ASSET = "HealthMeter.exe"
 UPDATE_ASSET_OLD = "Aion2-Gruppen-HP.exe"     # Name bis Version 3.5
@@ -1264,20 +1264,9 @@ class Overlay:
         rrect(c, x - 7, y - 2, x + 7, y + 2, 1.5, fill=col)
         title = "Gruppe" if always else "HP-Warnung"
         c.create_text(PAD + 24, y, text=title, fill=FG, anchor="w", font=(FONT, 10, "bold"))
-        if always:
-            sub = self.status_fn()
-        elif n and ndeb:
-            sub = f"{n} unter {int(round(self.cfg['threshold'] * 100))} % · {ndeb} mit DoT"
-        elif n:
-            sub = f"{n} {'Person' if n == 1 else 'Personen'} unter {int(round(self.cfg['threshold'] * 100))} %"
-        elif ndeb:
-            sub = f"{ndeb} {'Person' if ndeb == 1 else 'Personen'} mit DoT"
-        else:
-            sub = "alle wieder geheilt"
-        if rec:
-            sub = "● REC  " + sub
-        tx = PAD + 24 + (62 if always else 92)
-        c.create_text(tx, y + 1, text=sub, fill=DIM, anchor="w", font=(FONT, 8))
+        if rec:   # nur noch der Hinweis auf eine laufende Diagnose-Aufnahme
+            c.create_text(PAD + 24 + (62 if always else 92), y + 1, text="● REC", fill=RED,
+                          anchor="w", font=(FONT, 8, "bold"))
         # Zahnrad
         gx, gy = w - PAD - 10, y
         self.gear_box = (gx - 11, gy - 11, gx + 11, gy + 11)
