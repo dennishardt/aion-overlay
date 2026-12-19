@@ -31,10 +31,14 @@ jobs:
       - name: .exe bauen
         run: >
           python -m PyInstaller --noconfirm --onefile --windowed
-          --name Aion2-Gruppen-HP
+          --name HealthMeter
           --icon build_src/app.ico
           --add-data "build_src/app.ico;."
           aion2_overlay.py
+
+      - name: Kopie unter altem Namen (Update-Übergang für Versionen bis 3.5)
+        run: copy dist\HealthMeter.exe dist\Aion2-Gruppen-HP.exe
+        shell: cmd
 
       - name: Release-Notizen aus der Tag-Nachricht
         shell: pwsh
@@ -47,5 +51,7 @@ jobs:
       - name: Release veröffentlichen
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/Aion2-Gruppen-HP.exe
+          files: |
+            dist/HealthMeter.exe
+            dist/Aion2-Gruppen-HP.exe
           body_path: ${{ runner.temp }}/notes.md

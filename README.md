@@ -1,6 +1,6 @@
-# Aion 2 Gruppen-HP
+# HealthMeter
 
-Kleines Overlay für Heiler in Aion 2: Es warnt, sobald ein Gruppenmitglied HP verliert
+Kleines Overlay für Heiler in Aion 2 (früher „Aion 2 Gruppen-HP“): Es warnt, sobald ein Gruppenmitglied HP verliert
 oder Schaden über Zeit (Blutung, Gift …) von einem Gegner hat, damit du schnell heilen bzw.
 reinigen kannst. DoTs erscheinen lila mit Restzeit. Deine eigene Zeile ist blau hervorgehoben.
 
@@ -9,13 +9,13 @@ Das Overlay erscheint nur, wenn Aion 2 im Vordergrund ist.
 ## Download
 
 **[Neueste Version herunterladen](https://github.com/dennishardt/aion-overlay/releases/latest)**
-→ dort `Aion2-Gruppen-HP.exe` laden und in einen eigenen Ordner legen (z. B. `Dokumente\Aion2-Gruppen-HP`).
+→ dort `HealthMeter.exe` laden und in einen eigenen Ordner legen (z. B. `Dokumente\HealthMeter`).
 
 ## Einrichten (einmalig)
 
 1. **Npcap installieren:** <https://npcap.com/#download> – die Standardeinstellungen passen.
    Fehlt Npcap, weist die App beim Start darauf hin.
-2. **`Aion2-Gruppen-HP.exe` starten.** Windows warnt beim ersten Start evtl. mit
+2. **`HealthMeter.exe` starten.** Windows warnt beim ersten Start evtl. mit
    „Der Computer wurde durch Windows geschützt“, weil die Datei nicht signiert ist:
    **Weitere Informationen → Trotzdem ausführen**.
 3. Spiel starten und einer Gruppe beitreten.

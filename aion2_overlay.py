@@ -1,5 +1,5 @@
 """
-Aion 2 - Gruppen-HP-Overlay (Npcap, nur passives Mitlesen)
+HealthMeter – Gruppen-HP-Overlay für Aion 2 (Npcap, nur passives Mitlesen)
 
 Liest den Datenverkehr vom Spielserver zum Client mit und zeigt die HP
 deiner Gruppenmitglieder in einem kleinen Fenster, das immer im Vordergrund bleibt.
@@ -33,10 +33,11 @@ import urllib.request
 import webbrowser
 from tkinter import messagebox, simpledialog
 
-APP_NAME = "Aion 2 Gruppen-HP"
-APP_VERSION = "3.5"
+APP_NAME = "HealthMeter"
+APP_VERSION = "3.6"
 UPDATE_REPO = "dennishardt/aion-overlay"      # GitHub-Projekt mit den Releases
-UPDATE_ASSET = "Aion2-Gruppen-HP.exe"
+UPDATE_ASSET = "HealthMeter.exe"
+UPDATE_ASSET_OLD = "Aion2-Gruppen-HP.exe"     # Name bis Version 3.5
 
 # Als .exe ohne Konsole gibt es kein stdout/stderr – scapy schreibt aber dorthin.
 if sys.stdout is None:
@@ -120,7 +121,7 @@ class Updater:
         return getattr(sys, "frozen", False)
 
     def _get(self, url, timeout=10):
-        req = urllib.request.Request(url, headers={"User-Agent": "Aion2-Gruppen-HP-Updater",
+        req = urllib.request.Request(url, headers={"User-Agent": "HealthMeter-Updater",
                                                    "Accept": "application/vnd.github+json"})
         return urllib.request.urlopen(req, timeout=timeout)
 
@@ -131,7 +132,8 @@ class Updater:
         tag = data.get("tag_name", "")
         if _vtuple(tag) <= _vtuple(APP_VERSION):
             return None
-        asset = next((a for a in data.get("assets", []) if a.get("name") == UPDATE_ASSET), None)
+        assets = {a.get("name"): a for a in data.get("assets", [])}
+        asset = assets.get(UPDATE_ASSET) or assets.get(UPDATE_ASSET_OLD)
         if asset is None:
             return None
         return {"version": tag.lstrip("vV"), "url": asset["browser_download_url"],
@@ -1573,7 +1575,7 @@ class SettingsWindow:
 # --------------------------------------------------------------------------- #
 
 def main():
-    ap = argparse.ArgumentParser(description="Aion 2 Gruppen-HP-Overlay")
+    ap = argparse.ArgumentParser(description="HealthMeter – Gruppen-HP-Overlay für Aion 2")
     ap.add_argument("--process", default="aion2", help="Teil des Prozessnamens (Standard: aion2)")
     ap.add_argument("--iface", default=None, help="Netzwerkschnittstelle (Standard: automatisch)")
     ap.add_argument("--replay", default=None, help="Aufnahme (.pcap) abspielen statt live")
