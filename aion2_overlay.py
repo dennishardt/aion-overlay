@@ -34,7 +34,7 @@ import webbrowser
 from tkinter import messagebox, simpledialog
 
 APP_NAME = "HealthMeter"
-APP_VERSION = "3.8"
+APP_VERSION = "3.9"
 UPDATE_REPO = "dennishardt/aion-overlay"      # GitHub-Projekt mit den Releases
 UPDATE_ASSET = "HealthMeter.exe"
 UPDATE_ASSET_OLD = "Aion2-Gruppen-HP.exe"     # Name bis Version 3.5
@@ -1292,14 +1292,10 @@ class Overlay:
         else:
             rrect(c, x0, y, x1, y + ROW_H, 9, fill=bg)
         ix0, ix1 = x0 + (14 if m["self"] else 10), x1 - 10
-        # Zeile 1: Name (+ "DU"-Badge) und Prozent
+        # Zeile 1: Name und Prozent
         name_fg = ACCENT if m["self"] else FG
-        nid = c.create_text(ix0, y + 13, text=m["name"], fill=name_fg, anchor="w",
-                            font=(FONT, 10, "bold"))
-        if m["self"]:
-            bx = c.bbox(nid)[2] + 6
-            rrect(c, bx, y + 6, bx + 24, y + 20, 6, fill="#24375a")
-            c.create_text(bx + 12, y + 13, text="DU", fill=ACCENT, font=(FONT, 7, "bold"))
+        c.create_text(ix0, y + 13, text=m["name"], fill=name_fg, anchor="w",
+                      font=(FONT, 10, "bold"))
         if dead:
             rrect(c, ix1 - 38, y + 5, ix1, y + 21, 7, fill=RED)
             c.create_text(ix1 - 19, y + 13, text="TOT", fill="white", font=(FONT, 8, "bold"))
