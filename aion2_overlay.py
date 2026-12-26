@@ -9,7 +9,7 @@ Protokoll (selbst ermittelt, kann sich mit Patches ändern):
   0xFFFF      = Bündel: u32 Originalgröße + LZ4-Block mit weiteren Nachrichten
   0x921B      = Gruppenmitglied: entity, HP aktuell, HP max (varints), ...
   0x8D00      = Werte-Update: entity, maske; maske&1: n*(typ u8, u32); maske&2: n*(typ u8, i64), typ 0 = HP
-  0x3645      = Spieler-Spawn: entity, ..., 0x07 | u8 länge | name | u32 level
+  0x3645      = Spieler-Spawn: entity, ..., 0x07 | u8 länge | name | u32 klasse
   0x9200      = Gruppen-Info: u32 entity | 4 bytes | 0x24 | UUID (36) | 8 bytes char-id | u8 länge | name
   (0x8A33 / 0x921C enthalten den LEGIONS-namen, nicht den Charakternamen!)
 
@@ -34,7 +34,7 @@ import webbrowser
 from tkinter import messagebox, simpledialog
 
 APP_NAME = "HealthMeter"
-APP_VERSION = "3.9"
+APP_VERSION = "4.0"
 UPDATE_REPO = "dennishardt/aion-overlay"      # GitHub-Projekt mit den Releases
 UPDATE_ASSET = "HealthMeter.exe"
 UPDATE_ASSET_OLD = "Aion2-Gruppen-HP.exe"     # Name bis Version 3.5
@@ -89,10 +89,17 @@ OP_EFFECT_ADD = 0x382A        # Effekt auf Ziel: entity | 01 | flags | slot | sk
 OP_EFFECT_UPD = 0x382B        # Effekt auffrischen: entity | flags | slot | (wie oben)
 OP_EFFECT_DEL = 0x382C        # Effekte entfernen: entity | n | n * (typ | slot | grund [| entity + 8 bytes])
 RE_PARTY_INFO = re.compile(rb'(.{4}).{4}\x24[0-9A-Fa-f-]{36}.{8}', re.S)
+OP_SELF_INFO = 0x3633         # eigener Charakter: entity | 5 bytes | länge | name | server u16 | klasse u32
 OP_TICK = 0x3805              # Effekt-Tick: ziel | art | quelle | slot | ... ; art 0x0A = Schaden (DoT)
 TICK_DAMAGE = 0x0A
 DEBUFF_MIN_MS = 1500
 DEBUFF_MAX_MS = 600_000
+# Klasse: 4 Kennungen je Klasse (Volk/Geschlecht) -> (kennung - 1) // 4
+CLASS_BY_CODE = {1: "glad", 2: "temp", 3: "rang", 4: "assa", 5: "elem", 6: "sorc",
+                 7: "cler", 8: "chan", 11: "braw"}
+# Ersatzweise aus der Fähigkeit: die ersten beiden Ziffern der 9-stelligen ID
+CLASS_BY_SKILL = {11: "glad", 12: "temp", 13: "assa", 14: "rang", 15: "sorc", 16: "elem",
+                  17: "cler", 18: "chan", 19: "braw"}
 DOT_HOLD = 3.0                # DoT ohne bekannte Dauer: so lange nach dem letzten Tick anzeigen
 
 
@@ -385,6 +392,7 @@ class PartyState:
         self.lock = threading.Lock()
         self.members = {}
         self.names = {}            # entity -> name (auch für noch-nicht-Mitglieder)
+        self.classes = {}          # entity -> Klasse (Schlüssel aus CLASS_ICONS)
         self.custom_names = {}     # vom Nutzer vergeben
         self.messages = 0
         self.last_msg = 0.0
@@ -421,6 +429,7 @@ class PartyState:
                             name = self._read_name(b, k + 1, need_level=True)
                             if name:
                                 self._set_name(e, name)
+                                self._set_class(e, b, k + 2 + b[k + 1])
                                 break
                 elif op == OP_PARTY_INFO:
                     for m in RE_PARTY_INFO.finditer(b):
@@ -428,6 +437,11 @@ class PartyState:
                         name = self._read_name(b, m.end())
                         if name:
                             self._set_name(e, name)
+                            self._set_class(e, b, m.end() + 1 + b[m.end()])
+                elif op == OP_SELF_INFO:
+                    e, i = varint(b, 0)
+                    if self._read_name(b, i + 5):
+                        self._set_class(e, b, i + 8 + b[i + 5])
                 elif op in (OP_EFFECT_ADD, OP_EFFECT_UPD):
                     self._effect_add(op, b, now)
                 elif op == OP_EFFECT_DEL:
@@ -440,13 +454,17 @@ class PartyState:
     # --- Effekte (Buffs/Debuffs) ---
     def _effect_add(self, op, b, now):
         e, i = varint(b, 0)
-        m = self.members.get(e)
-        if m is None:
-            return
         i += 2 if op == OP_EFFECT_ADD else 1
         slot, i = varint(b, i)
         skill, dur = struct.unpack_from("<II", b, i)
         caster, _ = varint(b, i + 20)
+        if caster in self.members and caster not in self.classes:
+            cls = CLASS_BY_SKILL.get(skill // 10_000_000)
+            if cls:
+                self.classes[caster] = cls
+        m = self.members.get(e)
+        if m is None:
+            return
         if caster == e or caster in self.members or not DEBUFF_MIN_MS <= dur <= DEBUFF_MAX_MS:
             m.effects.pop(slot, None)
             return
@@ -584,6 +602,13 @@ class PartyState:
         if e in self.members:
             self.members[e].name = name
 
+    def _set_class(self, e, b, k):
+        cls = CLASS_BY_CODE.get((struct.unpack_from("<I", b, k)[0] - 1) // 4)
+        if cls:
+            self.classes[e] = cls
+        else:
+            self.classes.pop(e, None)      # ID neu vergeben: alte Klasse nicht behalten
+
     def _set_hp(self, m, hp, now):
         hp = max(0, hp)
         if hp > m.max_hp:
@@ -611,7 +636,7 @@ class PartyState:
                     name = "Ich"
                 else:
                     name = self.custom_names.get(m.eid) or m.name or f"Mitglied {m.order}"
-                out.append({"eid": m.eid, "name": name, "hp": m.hp, "max": m.max_hp,
+                out.append({"eid": m.eid, "name": name, "cls": self.classes.get(m.eid), "hp": m.hp, "max": m.max_hp,
                             "self": m.is_self, "last_drop": m.last_drop,
                             "drop": m.drop_amount, "updated": m.last_update,
                             "debuffs": sorted(m.dots.values())})
@@ -622,6 +647,7 @@ class PartyState:
         with self.lock:
             self.members.clear()
             self.names.clear()
+            self.classes.clear()
             self.custom_names.clear()
             self._clear_ids()
 
@@ -806,6 +832,130 @@ HANDLE = 34
 CRITICAL = 0.40
 FONT = "Segoe UI"
 
+# Eigene Klassen-Icons (18x18 PNG, base64)
+CLASS_ICONS = {
+    "glad":
+        "iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAACt0lEQVR42n3UT2xUVRTH8e+5987Me6/TDs4UY5WYoBLE"
+        "RIzCxoUSjemWuHdjEKJE9ugCcGNCoonS4IJF3biWjStDYvzDwkSCRtC0sWoUrDrQYabOezPz7rvHxTRDO6U963s/N/d3"
+        "To4AHDr9RURWOyPCK1r4GVABhHuXgqhYt6zKJ8TtM1++80JPDhz7LqnWwsVSXJv1WQfVwFYlAkYEUBSLjSbJs/bn/7XN"
+        "y6465U+V4vpsnq7kgBse31zGCP1BIBt4RISKC1oOLV9K6rNVXTnlFI74rBO2Q5wROpnn0ZmEl55u8GAjopN5OXfxd2d6"
+        "q0HhiBNkWrXYMhJnhU7qeWQm4cM39nH/jjIAX19r0cuDROVCBJk2bFPrkbnjQyQbFAD88W9GWBenGw9TAFWwZiOys1Ym"
+        "L5S4bGm2B3z2bZMksgTVYYbrkX4eSPuBoLDa24yUrNBsDzjx0c8sLadUSoY1ZwgZEbq9ghefanD+zSeYiCy7pqMtkV+X"
+        "U6ZiRwg69rW1nH2hHNgzxdzxfUQVszWSOHyhG8cDIASlGjsuXb3NW/OL7NoZ8VAjwq8htzoDTpzfGtmQEapMxJZLV2+z"
+        "cKM76tqfzR6vn/uJ3/5OmYzvjYwgERh4xXvl/WOPs3/3JN8vdej2Cnyh9PNAVLYbMtkEiUAIEJUN7766h+efvI+vfmxx"
+        "9IPrvP3xIrsfiHnv6F7SfoFsM3XOCLfSnPozj1Xl0P66fHOtxcn5BSYiy+XrLU7OL+KMUHIyavW6RaAiToP6Ffvws681"
+        "4mr9ueXmHf/D0qr59PI/knvFWaFStizc6PLLXylJxY5BqoAvJTtcyLO5u2skqs122neolBRr7r5uzHA2xvMRMbh4arRG"
+        "zJULB1OS7uEi756dTEo3rTFBldGtEHQcUZCAsTfzXvcsSffwlQsH0/8BmPNe0oMyZf8AAAAASUVORK5CYII=",
+    "temp":
+        "iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAADA0lEQVR42n2UPW9cRRSGnzMz9+7uzdq7sGDHQQQiHKVB"
+        "NAEUECKhwB0FokMUgMVvSBcn4gcgShQCTQhCFAiQrAgJWSmwKfh0AIVkBQYTbSwb7W72+37Mobj2ZiEWp5wzZ955zjtz"
+        "BODk0krR19KzYF5Rn86hKoAIYIwA4L2iAKCIqBjXAH/R/O3OXjn33FCOL30WlarhJ0G5spD2O6j3GBFEIMk8gzhDgSi0"
+        "BNagCl4VMQYXTZF0218MWvGLrlQJzgTlykLcaSXWiPOKdOOETJVaVODU0YNYEdY2ttnuDjEiRIHDqNe400rDqeoC2jrj"
+        "VFhMB10vguuMUqmWQo4fnuHU/CwnjtzP3HQJgJ3eiLXft1m5fosfbjZpDWI5EFqXDrpehUV55q3LKuQYr554hBcefZBD"
+        "lbwYoD1MKDhD0dnxWuP2gM+v/sX7X9dzXMAAiAipV07Oz3KoUqI9TLhS32Jp+Udeu7hKe5CgCmmmpN4zN13i2flZUq+I"
+        "5Ga4PZVMlc1mn2MzFd5bq/POV9cpBZbpUoiR3EJrBK+gCjfbfTLV8S0duz57VXpxOi6IAkclCrGGu0IE+nGauyeA7qJB"
+        "rnJ7mKDAgdCRqZJ5ZUJ0HAp0hsm/cmYy2RslCPDYA/dQcBbd7xRAgM4oZTJrIMeKAsvKjS26o4QnDtd4/thBWoOYcIJN"
+        "0THWl782iAKL3xUze1jFwHJtq8351ToAbzx9lJlykWY/HjuTecWIcH71Bte22hQDO8Yby2VeqUYhH367wU+NFg/Xyrz7"
+        "8lM8+dB9xKnHqxJYw8+NFh98s0E1Csm83t2jnD3/Y+eW16lvdzhSK/P2S49zbxRiRPhtp8vS8joi+d7JMIruiLUeVL0q"
+        "RWf5s9lj8dIaH3//ByJCMbB8enWT1y+tstnsUXR7vVEVa72iO06UC65UPp10WgmizitSDCyp97x5eZ1fbrUJrOGj7zYo"
+        "FxzF4M4hKKkrlYOk07qw7xjZs1hE6I7ytzVVCFDuvKv/jhH5v8EGYPOGTDZ238H2D5jKkje70LQCAAAAAElFTkSuQmCC",
+    "assa":
+        "iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAADuUlEQVR42nWUW2xURRzGfzNzdvfsvTcLBUOFYE1bNRQE"
+        "0YRLCdEijRUt8mBjEzSRGNRoojUEQ9GolRCMRsMDiUaF4IVIrQ8IiYZGokgpmopCCEitvSCml223u2d7zpnxoQiuwXma"
+        "l/nyze/7/n8BsGJbs62Ls61KqCaMKdO+LwwIrn+MUsogxJBv/L1yONzauf0DRyzaVh8JF4QPhmL2PenxCZypHHE7ihQS"
+        "Y0yeghACbQwTTho7GCKWiJNLO0eyY9l1an7D7a+EEuHm9Oi4W112i1x7a604e+kCvvaRUuaJ+NrHkoqmJQ/g+9oM/DXo"
+        "RQqiFVJgqTl1VfvRxs65U2rXQy+JNVUrKU0Uc/jMt9hWCMO0Kykk6VyGrXWbaVq8jsqZ88WBnw5JS0ijjamUAlGCb6SU"
+        "Uuzrasf1Pe6rquWpFc2MZlIoqVBSMZpJsXn5o6ytXoXre+w72Y6QQuAbKRAlqryuutUAQRXg1B+ncbwcd89bRM2N1Yxm"
+        "UvzYf5qcl6OxZg3PrNwIwFtH32P/yQ6Sdhx9haP1DwNtNCWxIj7qOkhZcgaP3NHA86ufoHekH2MMLas3AbC/u4MPT3xO"
+        "SawIX/vXGC57c31eNFJIsq5DW0MLtTffxVgmhQEKI0k6z//AC+2vEw7YaKPzEpV58SJwfY+s67ClYwddfT0URJIURpJ0"
+        "9/3Mi1+0kXUdXO0h/lMz+e94p3yXWclSnq19jFgommfd0z7JcILnVj3OrEQpU76LENfErLzKYlBS0bhgDffftpriaCHj"
+        "ThpjDHfetIBPNr6D1pqvfj0KmOs70kYTDUboGTjDzm/2UBwtBODlQ2/z2pF3AUjacXZ+vYeegbNEgpE8TldhTxdukvKi"
+        "2eze8CoGw+WJYWYkSrCkone4n9kFM5FCsunjLfw+MkAsFL0qpsrrqlsFAk/7lMZL2PXgVsqSM3j6QCvvH/+UOYWz6B3u"
+        "p6WjjZ6Bs2xYWM+S8gUc+62byVwGJaY/pebUVW22LMtOZcZ5eGG9uLdyOVu+3MGxC13EQlEOn+mk8/wJkuEYF4f76Rsd"
+        "ZH3NWkYyYxy/eMpEwxHja39YLNvV2BaIh1uc8Uk3Fopaswtmil+GzhEOhNBmGj4wPcRCkHVzVJdVMDB2yaRzk56diAbc"
+        "iewb6oal876TUiy245GKrJMVQ6nLhIP21RVijLl2BwLKYnDsTzRGhOMRNZV2jmRTzpNqqPOcO3fp4gNewAkopeYGlBW7"
+        "8vB/F1swEDRSqUHP9Xar0cim77d/lv0bsuedAojCYX8AAAAASUVORK5CYII=",
+    "rang":
+        "iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAADNElEQVR42q2US2hdVRSGv7X3Ofe8ctOQNNLLLcUm9oli"
+        "HymROhARqlCjJBMHCkUo1jqwA+3MQcGZr0nBqNiK2OpE48BEsCBWCka0tbEtoiBtrY80Jq3xpvd9zl4Oktw0kKEL9myv"
+        "b69/rX8vAdj33gNhl6seQXgqy7SAIiCimiFiMWJwmrEQiqDWyiTKiRsmOvL+01/X5Jm3d8aRmE+jvLenVs5QpwhC5lJ8"
+        "L6CR1mimdeKg/XYYYoQwsVTn0lNVdYP2/oHiy3F7bl91Lm3iMCIimUuJgjYOD52kb8MjzN6a4s+bv5CzYQuEQ9OGS6O8"
+        "v1HrzrP9jxU/yjIX4rAIAiBiyFzKjt49rF9zL/2bBgj8mEu/ncG3uYWSEBSTZU5VZYu9b6D4CvNqZPExI5ZKvcTa7s18"
+        "8cO7BH7M7i2DiAiXrp0h8CNUdREmArFhxVBEDKGfMFP6g6OjB7h8fYK9fQdZ172VWqOMNd6yjBZIxGCMXXYUJQlWoaqM"
+        "jL8BwN6+g2SuSa25HGYWBVfrc5QqNyiVZyiVZ/i3PE0jrTFbmaaRVrl49TS/Tp5jW89DHB46wbrurcyW/0ZRADwRQ71Z"
+        "4dFdz1Hs2ki9WcEaj9Q16S1spytfpFybRdXRkdwBKHcVdvLi4Ad8deEkY2eHUXV4S11R8nEXbdqJMQbnMkI/oSPpJsol"
+        "qCqBH6OAANZYcl6w5KtD7+xSEGqNWzhNAcGIoVwrsf/h1zh98UOuTl0A4KUnRugt7ODy9QlGxl/n59+/JYk6EMxiRUoU"
+        "5FvzN2Iw4uHZgHzUiWdzbCr201PYzsSVL3nr8+cxxtKerMa5DNDbpKlbaNuCcTXDiFCplxAxDO1+AUEY+34YYyxRro3M"
+        "pa373so+ElQdtWaZ1e1rebz/ED1rtjF2dphr0z+RhKuWQQA8hRlj6dR0yd1OM6Igz53dd/PgPU8CcOr8cUa/e5M4l1+Q"
+        "Mz8h8VCXcdOgeiyMfYOQoqggOJcR+BFJ2MGVqR85+tkBPvnmVUI/bvkGRRHSMPYNqsf+vzVybnSyuXlow8dBo+GLYb0q"
+        "bfNfxopzKcZ45LxwpcX2V9bU4X+8+Nnj+8er/wGu2XgapnZH+wAAAABJRU5ErkJggg==",
+    "sorc":
+        "iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAADCElEQVR42o2Uz2tcVRTHP+e+H/Pe/J7MTGMSHW1DWyiJ"
+        "oKDioosohIoiCOJChSLdWBC3LsS27nTjPyAoggt3guDGoEF0Z4TSFlcKmgaKjjNNZtJ5M+/HPS7eNJ2RCp7dPdzzvd/z"
+        "Ped+BeDy+e2gaY9dAV63Nl1SVADhbuj8SRA1xr0FfN4zf115/7ONsVx+YadYr3pfloP65igeYDVjNlTBOAKqqN7LG3Eo"
+        "+lUOx/vf7A+Sl0yt5l4qB/XN4bifWE11FkQEbKY8+8YKxZpLluoRM6upDsf9pBzUN2s195IRuBDFQyuCm5dOXzTCZJRx"
+        "4vEqaxtNGksBWarI0RUREdwoHlqBCwZoZZqaWZC8JcU4wpMvLoLCw+sV0thizDznvJbWXHq2pTRWmg8GPLBaRIHTT9dp"
+        "LBWYjLJcs3/FfYGMIyQTy0NnyjieYDOl2vZ5+d1VijWPOMoQ8z+AkonFDw3rzzRRzRmqVdqdkFfeW6XU8MgSnRPjCEim"
+        "4p59dZmlkyU66xUWTxQRyRmK5MxanZDnLnZIE53dLdwjca3ih4YzZxucfKJGdJgC8PfumOvbPTbOr+TMFJZPl6g0PaJB"
+        "inEFdMpIjBCPLZ21CkHJodr2WTxeJEuVrY9v8uMXt/j96gAxgmaKHzosnyqRTCxm2l8ONB235xvECFmqZKny3Sd77N4Y"
+        "Um64fPvpHuM7GWJkbrpzGlmrFEKHX3cO6O5GGAODbsz17R5h1cW4hsN+SjRIAaW7G/HbzgF+6GCtzottHCGOLNe2eogR"
+        "Ki2P8oLHnf2E0UFCseZSO+YjRri21SOO7Nw+OeceffMtR9zA2gzHM9LbG1OqebQ7IaeeqjPsJyysBDz/9iMUQodffrjN"
+        "T1/9efcjqyOeKrYnH7129YNKofHOcNxPRHBVReIoo90Jeexci7WNJsYIN77v8fPXXbp/RPihg4iqKmklWPCGk9sf3rOR"
+        "sL45muQ2Yky+2ZMoo7kSIAZ6N8f4oYNXMFiruY0UqhxGuY3IfxmbCCJTQACvYFCrqN7f2P4BUohbfQ2jr+kAAAAASUVO"
+        "RK5CYII=",
+    "elem":
+        "iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAAC8klEQVR42q2UTWhdRRTHf2dm7r2vL+8jL20wVls0IVoT"
+        "K4UoigjqJgoVxLVB0LrQjS7dlZKlS1FwUxUJ4kaEgCjZSHFRRFKFNv0wsYqVNDWa5H0kvnfvnTkuXsyHrwsXHhiYzfn9"
+        "z/+cMyMAXz/5YSGvHTxjhKk8+DsVFUC4fagg6oy9GZQZt/7nmafPvdyW2edmi7H1n1eT8mQzbRE08F/CiKEcl6h3mnOp"
+        "ty+YyOSnq3FlcqNdz7x67cmQ3SNWECMg4NVrPW1k1aQyGZn8tEP0VCtrBQQnyI4dMd1ryLcrVMj+ykAVk1iMEcnS3LVo"
+        "BURPOUEOefXInpaIEfJ2Dl5JBgqoKmINdz9zD3c8epi+I2WMM9z46mdZ+vSKmMgccj1OjJBv5VRGqoxOjdN/bAACSGSI"
+        "yzF/fH+LlW9+wxUjRqfG+P27m9SvreH+DfGppzxc5bG3n8L1RftEOuttFt69wMr5ZcZfPwGqdNbbiDN7QNvOskbKsVeO"
+        "4/oiQhYwznRbFJSkVuD+Vx+iMFjkwTcmWJxZYGu5RVxNtkH/QFopY6+dYHBiCA2KicyujhVQGJwYYujxu/j1i+v8+PEC"
+        "UTlGve5WlG9mHH/zYY6eHMZ3PDa2vZuoio0tS59c4dpHF/dZN2KFrJly30vjHD05zLdvnWN1fgUE1Ctod/QhC4gRVudX"
+        "uPz+D0SleGctAJzveIqHS4y+OMald+b5ZXaJ9uoWtQcOktQKu4qRId/MuPrBRaLKfgiA0zx0E0SojNR4ZPoJKiP9JP0F"
+        "0kaKZgEMbFxdY3Fmgeb1Oq7o0LD/ETh7wNH4aYPFmcscefZeQh7YvNHk0nsXuHV+GfUBEaGz1gYrt4UAyJfPf7bqxA20"
+        "N9viYishKKHjQQR3wO1MdO8a7DQfVSdOc83XDCpnS3HJRH1RjhO1iSWuJsTVGHHSfahW0KA9EJS8FJUMKmdNFtx0vdOY"
+        "q8aVyIoVtKu6d2L0OsGKlf5CNaqnjbksuGn5vz62vwEMVFgpej5CgQAAAABJRU5ErkJggg==",
+    "cler":
+        "iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAACTElEQVR42q2UvWtUURDFfzP37mY3z41ZWAliEaJWyQoB"
+        "i6iN2KSUTW8j+RPEQgIhjVqIf4CC2Fglir2N2BgCFgmCVSCkkmBgJc/9cPe9OxbvZT8IdpnqMXPnzNxzzrsC8PntbKkS"
+        "LmwgPEhSu2yGAIIomAGACFgAMBHMO/mJ8S7WPxv3Hh525durm5N96Xycrrjlk1YghGFjSLqIKABmAfWlAbCqMBUpv+P0"
+        "U8HKK9qjvV6tuOVmnPTTND8lSki6RLV56o1N6o1NotoCIelCDpymZs046VcrbrlHe10RWY3bacDEiyCcRkiZu7NGZWaR"
+        "yswic7efYCEdlEUQTHzcTgMiq16glqQZBaMh6hAtYBkvuIkp1BWHnOVgSYoI1PxIZ/5hiCgBsNAbcISFrFMUI8Dp8vkg"
+        "PyS2kx/OGkO/hY1Mx0KW0/5QQdGBAF5ESZMOUW2e2aXHqC9jIQGMqLYwwClVr1FvbOXLe0LS4XDnBa3jHzhfxhsGCNfv"
+        "PiO6VOd/4QoRF6/cGssVSlX2PqxgGMo5hc8UN/a/rDG79AhfquZEGuXpq7hClHGWdGg39we1pNvkcOdlJg6CbL+et1MX"
+        "YwFRnxmy3+JGY4up/DqtX9/Ze38f0SJgGY+jZOf+R305m2UGooj2zqwvWhwAqZvAzsifJ4ZiZ14SVxwYEnG5dSzbaNQa"
+        "gBoce0cwY6xiIcVCPwMUJf17Qkh6Y7+AGeYdweBYMXtTmXSKWDIGpo6Dr0+Jj3aJj3Y52H6OqBsDQSypTDrF7M25PSNy"
+        "Xg/bP5bRPnh17Eu3AAAAAElFTkSuQmCC",
+    "chan":
+        "iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAADD0lEQVR42n2UT2hcVRTGf+feOzNvpiSTJtE2CTQyjHFT"
+        "CkFC3WgNFBfNKnFRxD8tFkSE2l1pd01dduHaRRei4Mr6DzfFaK0oYhWhJVGoGyk42GZmMs28yZu8d+/pYjpD01a/1eU7"
+        "93ycc+65nwB8d2w6Ko4NnxPR1zLPhIIAIsYS0i4AJldAgwdQAXWWmqp8vFW/e27+w78T+fKtZ0tju7qflSP30t3EE1Tp"
+        "wycxhdEJALqNGjbaNYgZEYYjSyvJLtfjwqJ95/nx90aK7lhzK00VjIAghrC9xfTCuzzzxgUmX3gVk4/Y+PMnxOUBJYAm"
+        "mc9GirkZJHMG1RObSRZAnDFWxFh8ElOeOcj0wilcqYwrlZleOEV55iA+iRFjMcYKiNtMsoDqCSOi4x5jCF7SuAkoaKC0"
+        "pwJA8CnqM4AepwFQ0rgJwYvHGBEdN2DQNKGyeIap+eOoKiFNaKxewSdtjM0h1pFtbdJYvUJIE1SVqfnjVBbPoGkCGIxY"
+        "i+92yDotqkeXmT19iX1HTpK2N/j9wsuk7QYh2+b6+6+QbjbYd+Qks6cvUT26TNZp4bsdxFoMISD5iPqNlV75e6tUls4y"
+        "t7xCcXyaZP0WWbxBaeJp5pa/pbJ0ltLeKgD1GytIPoIQMKoBm4uIazdprl0dPG9++AlG97+IakCDZ3T/IfLlJwfx5tpV"
+        "4tpNbC5CNeB6tCAIqx+8zdiBw0weep1ydQ4NAVRBtXcGWn9d45/vP6J+/RtEDL3d1b6QghhEDHd+/Yo7v33NnueWEOMY"
+        "euoA4nK0b63R/ONHbl/7AoLHRkMMcqEv9ABRKqMa+PfnT9EQmDr8JiYfUfvhE3y3jSuNICL97zKA4yH0L7hSGb+dDFoz"
+        "+SJiba9NDQ+nYfgPaPD3l29APFLFDiFV1q0QtN/bTjnUZ4+t4P4w1ApBlXWDyMWhyBnQbIeYKsbmKeyexA0Gu1MENBuK"
+        "nEHkomt28ueNdGd3F3M7bUQEzVJu//I5qOK7MSZX6M0MsCIyHLlcK8kuNzuF8/J/xgaKT2JAHvSixxrbPSxNhVUJqFq0"
+        "AAAAAElFTkSuQmCC",
+    "braw":
+        "iVBORw0KGgoAAAANSUhEUgAAABIAAAASCAYAAABWzo5XAAACyElEQVR42o2UzWsdVRjGf++5587MzddN6m2xYIVUe28q"
+        "EtoGrYgQXOjGD3AjglIX3bnQhQu3LcWdC/+BLpQqqAshVCzZlGoL4koXLkvrRwlBTWKddu7M+XhdTO7Em6bQAwMDM/Oc"
+        "5zzvbx4BuLy8nPmMMwZ5y0c9qCDU115LBdQaWYvoBTvkzPNXrgxlZWlpIpmb+rqbtl/813miKg+yjAjTbcs/pVutNvPX"
+        "Wqee7J+bTdtvb5WVUzDGmMaJGAPbws29CGIMUVWHPvjZNOm7xFoDejp3PiJiRUR8UaAhgAi+KBoHvihABA0BXxSIiCBi"
+        "c+cj6GkjSC+oGgFR5+j2B9hOh1hVdAcLTVTdwQKxqrCdDt3+AHUOAam/lZ4FkFYLd/s286+/wRPvvc/6te/Jb97gsTdP"
+        "8fs3KwjCIy+9wvXPPmV6/jAHnn2OXz7+iJtffUF7ZgYNAduMIga6/QUApucPk87NATA7OEqMEYDeUyexkxMA7Fs8xo0v"
+        "P2+Obv8/CXcnB1X83bu4PEdDwOU5oSpBlVAUyPYoYlWOEbIjJEIr64AIM48fAY7UOx873rwyt7gIIY5GOobDjlCMqEZC"
+        "WXL9wieYdntbXwhlyaGXX6Xz8EGUWkh38WbHmVXUe+789muNgDFNfrGq6ueqiGrN1X2FYsROTnL87If3J3rktNVqYN0R"
+        "UsWkGbdWL9F7+hlMkhCK4djfNnJgrEVj5I+LK5gk2SH/0gvLOgo7ViUmSZk89CgPnVgCrTOq94ogQrG2xp8//kAsS0ya"
+        "NkJW0b+smH1eVWxnQsrNTbL9Bzj6zrt7Hm392lVurX5L1ttPcE6tiHqNGxbk/FTbfrBVOhdDsK00lXLjb9avflcHO3IU"
+        "I2IMGz//RCvLiCEoip9KbHurcuf3rBENgVAOd3kRQDHWYtIMA2M1InsWm4iImF3FpoCgGlVU7ym2/wCz1V1OEcEevQAA"
+        "AABJRU5ErkJggg==",
+}
+
 DEFAULTS = {"mode": "warn", "threshold": 0.90, "linger": 2.0,
             "show_self": True, "alpha": 0.92, "only_in_game": True, "auto_update": True,
             "warn_debuff": True}
@@ -917,6 +1067,7 @@ class Overlay:
         self.root.geometry(f"{HANDLE}x{HANDLE}+{x}+{y}")
         self.canvas = tk.Canvas(self.root, bg=KEY, highlightthickness=0, width=HANDLE, height=HANDLE)
         self.canvas.pack(fill="both", expand=True)
+        self.class_icons = {k: tk.PhotoImage(master=self.root, data=v) for k, v in CLASS_ICONS.items()}
         self.canvas.bind("<ButtonPress-1>", self._press)
         self.canvas.bind("<B1-Motion>", self._drag)
         self.canvas.bind("<ButtonRelease-1>", self._release)
@@ -1294,7 +1445,12 @@ class Overlay:
         ix0, ix1 = x0 + (14 if m["self"] else 10), x1 - 10
         # Zeile 1: Name und Prozent
         name_fg = ACCENT if m["self"] else FG
-        c.create_text(ix0, y + 13, text=m["name"], fill=name_fg, anchor="w",
+        nx = ix0
+        icon = self.class_icons.get(m["cls"])
+        if icon is not None:
+            c.create_image(ix0, y + 13, image=icon, anchor="w")
+            nx += 24
+        c.create_text(nx, y + 13, text=m["name"], fill=name_fg, anchor="w",
                       font=(FONT, 10, "bold"))
         if dead:
             rrect(c, ix1 - 38, y + 5, ix1, y + 21, 7, fill=RED)
